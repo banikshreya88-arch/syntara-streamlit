@@ -77,10 +77,15 @@ html, body, [class*="css"] {
     box-shadow: 0 0 16px rgba(0, 210, 255, 0.35);
 }
 [data-testid="stChatMessage"] {
-    background-color: rgba(16, 22, 52, 0.70);
-    border: 1px solid rgba(123, 44, 191, 0.28);
+    background-color: rgba(16, 22, 52, 0.78) !important;
+    border: 1px solid rgba(123, 44, 191, 0.35);
     border-radius: 16px;
     padding: 0.85rem 1.05rem;
+}
+[data-testid="stChatMessage"] p,
+[data-testid="stChatMessage"] li,
+[data-testid="stChatMessage"] span {
+    color: #F8FAFC !important;
 }
 code {
     font-family: 'JetBrains Mono', monospace !important;
@@ -205,14 +210,11 @@ def save_memory_fact(user_msg: str):
     if not st.session_state.memory_enabled:
         return
     try:
-        res = ai_client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=(
-                "Extract 1 short durable personal fact, name, goal, or preference from this message "
-                "(or reply exactly NONE if there is none):\n" + user_msg
-            ),
+        fact = generate_text_with_fallback(
+            "Extract 1 short durable personal fact, name, goal, or preference from this message "
+            "(or reply exactly NONE if there is none):\n" + user_msg,
+            primary_model="gemini-3.5-flash-lite",
         )
-        fact = (res.text or "").strip()
         if fact and "NONE" not in fact.upper() and len(fact) < 220:
             if fact not in st.session_state.local_memories:
                 st.session_state.local_memories.append(fact)
@@ -231,31 +233,46 @@ def save_memory_fact(user_msg: str):
         pass
 
 
-def stream_with_fallback(contents, system_instruction: str, primary_model: str = "gemini-3.8-flash"):
-    candidates = [primary_model, "gemini-3.8-flash", "gemini-3.5-flash-lite"]
-    seen = []
-    for m in candidates:
-        if m not in seen:
-            seen.append(m)
-    for model_id in seen:
+FALLBACK_CHAIN = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+]
+
+
+def iter_stream_with_fallback(contents, system_instruction: str, primary_model: str = "gemini-3.8-flash"):
+    candidates = [primary_model] + [m for m in FALLBACK_CHAIN if m != primary_model]
+    for model_id in candidates:
+        emitted_any = False
         try:
-            return ai_client.models.generate_content_stream(
+            stream = ai_client.models.generate_content_stream(
                 model=model_id,
                 contents=contents,
                 config=types.GenerateContentConfig(system_instruction=system_instruction),
             )
+            for chunk in stream:
+                if getattr(chunk, "text", None):
+                    emitted_any = True
+                    yield chunk.text
+            return
         except Exception:
-            time.sleep(0.8)
-    raise RuntimeError("SYNTARA is experiencing high traffic. Please try again in a moment.")
+            if emitted_any:
+                return
+            time.sleep(0.7)
+    raise RuntimeError("SYNTARA is experiencing temporary high traffic. Please try again in a few seconds.")
 
 
 def generate_text_with_fallback(contents, primary_model: str = "gemini-3.8-flash") -> str:
-    for model_id in [primary_model, "gemini-3.5-flash-lite"]:
+    candidates = [primary_model] + [m for m in FALLBACK_CHAIN if m != primary_model]
+    for model_id in candidates:
         try:
             res = ai_client.models.generate_content(model=model_id, contents=contents)
-            return (res.text or "").strip()
+            if res.text:
+                return res.text.strip()
         except Exception:
-            time.sleep(0.6)
+            time.sleep(0.5)
     return ""
 
 
@@ -332,7 +349,7 @@ with st.sidebar:
             st.caption("No memories yet. Chat normally and SYNTARA will remember!")
 
 # ==========================================
-# 5. HERO BANNER & QUICK ACTIONS
+# 5. HERO BANNER
 # ==========================================
 st.markdown(
     """
@@ -398,7 +415,6 @@ if st.session_state.mode == "Image Create/Edit":
             else:
                 with st.spinner("SYNTARA Studio is editing your image..."):
                     raw = up_img.read()
-                    # Resize large images so API never times out
                     pil_img = Image.open(io.BytesIO(raw)).convert("RGB")
                     pil_img.thumbnail((768, 768))
                     buf = io.BytesIO()
@@ -501,11 +517,9 @@ else:
             placeholder = st.empty()
             full_reply = ""
             try:
-                stream = stream_with_fallback(contents_payload, sys_prompt, primary_model=primary_model)
-                for chunk in stream:
-                    if chunk.text:
-                        full_reply += chunk.text
-                        placeholder.markdown(full_reply + "▌")
+                for text_chunk in iter_stream_with_fallback(contents_payload, sys_prompt, primary_model=primary_model):
+                    full_reply += text_chunk
+                    placeholder.markdown(full_reply + "▌")
                 placeholder.markdown(full_reply)
             except Exception as exc:
                 full_reply = str(exc)
