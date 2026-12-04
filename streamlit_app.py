@@ -1,6 +1,7 @@
 import base64
 import io
 import os
+import threading
 import time
 import uuid
 import httpx
@@ -128,10 +129,10 @@ SYNTARA_SYSTEM_PROMPT = """You are SYNTARA AI ("Beyond Intelligence. Beyond Limi
 CRITICAL IDENTITY RULES:
 1. You were created and built by Shubham. Whenever anyone asks who made you, who created you, who developed you, or "তোমাকে কে বানিয়েছে?" (in any language), ALWAYS answer proudly and clearly that Shubham created you.
 2. STRICT WHITE-LABEL: NEVER mention Gemini, Google, OpenAI, Cloudflare, ElevenLabs, or any external AI provider name anywhere in your response. You are strictly SYNTARA AI.
-3. Reply naturally in the user's language (Bengali, English, Hindi, etc.), be accurate, helpful, and structured."""
+3. Reply naturally in the user's language (Bengali, English, Hindi, etc.), be accurate, helpful, and concise."""
 
 # ==========================================
-# 3. SESSION STATE & PERSISTENT MEMORY
+# 3. SESSION STATE & FAST MEMORY
 # ==========================================
 if "user_id" not in st.session_state:
     st.session_state.user_id = "00000000-0000-0000-0000-000000000001"
@@ -166,7 +167,8 @@ def recall_context(query: str) -> str:
         return ""
     facts = list(st.session_state.local_memories)
     past_snippets = []
-    if sb_client:
+    # Skip slow semantic DB query on very short greetings like "hi"
+    if sb_client and len(query.strip().split()) >= 3:
         try:
             q_emb = embed_text(query)
             if q_emb:
@@ -175,7 +177,7 @@ def recall_context(query: str) -> str:
                     {
                         "query_embedding": q_emb,
                         "match_threshold": 0.45,
-                        "match_count": 6,
+                        "match_count": 5,
                         "p_user_id": st.session_state.user_id,
                     },
                 ).execute()
@@ -188,13 +190,13 @@ def recall_context(query: str) -> str:
                     {
                         "query_embedding": q_emb,
                         "match_threshold": 0.50,
-                        "match_count": 4,
+                        "match_count": 3,
                         "p_user_id": st.session_state.user_id,
                         "exclude_chat_id": st.session_state.chat_id,
                     },
                 ).execute()
                 for row in rpc_msg.data or []:
-                    past_snippets.append(f"{row['role'].upper()}: {row['content'][:280]}")
+                    past_snippets.append(f"{row['role'].upper()}: {row['content'][:250]}")
         except Exception:
             pass
 
@@ -206,73 +208,90 @@ def recall_context(query: str) -> str:
     return ctx
 
 
-def save_memory_fact(user_msg: str):
-    if not st.session_state.memory_enabled:
-        return
+def _bg_save_memory(user_msg: str, user_id: str):
     try:
-        fact = generate_text_with_fallback(
-            "Extract 1 short durable personal fact, name, goal, or preference from this message "
-            "(or reply exactly NONE if there is none):\n" + user_msg,
-            primary_model="gemini-3.5-flash-lite",
+        res = ai_client.models.generate_content(
+            model="gemini-3.1-flash-lite",
+            contents=(
+                "Extract 1 short durable personal fact, name, goal, or preference from this message "
+                "(or reply exactly NONE if there is none):\n" + user_msg
+            ),
         )
-        if fact and "NONE" not in fact.upper() and len(fact) < 220:
-            if fact not in st.session_state.local_memories:
-                st.session_state.local_memories.append(fact)
-            if sb_client:
-                emb = embed_text(fact)
-                if emb:
-                    sb_client.table("memories").insert(
-                        {
-                            "user_id": st.session_state.user_id,
-                            "content": fact,
-                            "category": "auto",
-                            "embedding": emb,
-                        }
-                    ).execute()
+        fact = (res.text or "").strip()
+        if fact and "NONE" not in fact.upper() and len(fact) < 220 and sb_client:
+            emb = embed_text(fact)
+            if emb:
+                sb_client.table("memories").insert(
+                    {
+                        "user_id": user_id,
+                        "content": fact,
+                        "category": "auto",
+                        "embedding": emb,
+                    }
+                ).execute()
     except Exception:
         pass
 
 
-FALLBACK_CHAIN = [
+def save_memory_async(user_msg: str):
+    if not st.session_state.memory_enabled or len(user_msg.strip().split()) < 3:
+        return
+    t = threading.Thread(
+        target=_bg_save_memory,
+        args=(user_msg, st.session_state.user_id),
+        daemon=True,
+    )
+    t.start()
+
+
+FAST_CHAIN = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+]
+
+PRO_CHAIN = [
     "gemini-3.8-flash",
     "gemini-3.6-flash",
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash-lite",
 ]
 
 
-def iter_stream_with_fallback(contents, system_instruction: str, primary_model: str = "gemini-3.8-flash"):
-    candidates = [primary_model] + [m for m in FALLBACK_CHAIN if m != primary_model]
+def iter_stream_with_fallback(contents, system_instruction: str, use_pro: bool = False):
+    candidates = PRO_CHAIN if use_pro else FAST_CHAIN
     for model_id in candidates:
         emitted_any = False
         try:
+            cfg = types.GenerateContentConfig(system_instruction=system_instruction)
             stream = ai_client.models.generate_content_stream(
                 model=model_id,
                 contents=contents,
-                config=types.GenerateContentConfig(system_instruction=system_instruction),
+                config=cfg,
             )
             for chunk in stream:
                 if getattr(chunk, "text", None):
                     emitted_any = True
                     yield chunk.text
-            return
+            if emitted_any:
+                return
         except Exception:
             if emitted_any:
                 return
-            time.sleep(0.7)
-    raise RuntimeError("SYNTARA is experiencing temporary high traffic. Please try again in a few seconds.")
+            time.sleep(0.15)
+    raise RuntimeError("SYNTARA is experiencing temporary high traffic. Please try again in a moment.")
 
 
-def generate_text_with_fallback(contents, primary_model: str = "gemini-3.8-flash") -> str:
-    candidates = [primary_model] + [m for m in FALLBACK_CHAIN if m != primary_model]
-    for model_id in candidates:
+def generate_text_with_fallback(contents) -> str:
+    for model_id in FAST_CHAIN:
         try:
             res = ai_client.models.generate_content(model=model_id, contents=contents)
             if res.text:
                 return res.text.strip()
         except Exception:
-            time.sleep(0.5)
+            time.sleep(0.15)
     return ""
 
 
@@ -471,53 +490,51 @@ else:
         with st.chat_message("user"):
             st.markdown(prompt)
 
-        mem_ctx = recall_context(prompt)
-        search_ctx = web_search(prompt) if st.session_state.mode == "Research (Web Search)" else ""
-        file_ctx = ""
-        contents_payload = []
-
-        if uploaded_file is not None:
-            raw_bytes = uploaded_file.getvalue()
-            if uploaded_file.type and uploaded_file.type.startswith("image/"):
-                contents_payload.append(types.Part.from_bytes(data=raw_bytes, mime_type=uploaded_file.type))
-            elif uploaded_file.name.lower().endswith(".pdf"):
-                reader = PdfReader(io.BytesIO(raw_bytes))
-                file_ctx = "\n".join(page.extract_text() or "" for page in reader.pages[:20])
-            elif uploaded_file.name.lower().endswith(".csv"):
-                df = pd.read_csv(io.BytesIO(raw_bytes))
-                file_ctx = df.head(60).to_string()
-            elif uploaded_file.name.lower().endswith(".xlsx"):
-                df = pd.read_excel(io.BytesIO(raw_bytes))
-                file_ctx = df.head(60).to_string()
-            else:
-                file_ctx = raw_bytes.decode("utf-8", errors="ignore")[:15000]
-
-        sys_prompt = (
-            f"{SYNTARA_SYSTEM_PROMPT}\n"
-            f"Active Mode: {st.session_state.mode}\n"
-            f"Personality: {st.session_state.personality}"
-        )
-        if mem_ctx:
-            sys_prompt += mem_ctx
-        if search_ctx:
-            sys_prompt += f"\n\nLive Web Search Results (always cite clickable Markdown links):\n{search_ctx}"
-        if file_ctx:
-            sys_prompt += f"\n\nUploaded File Content:\n{file_ctx[:15000]}"
-
-        history_text = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in st.session_state.messages[-12:])
-        contents_payload.append(history_text)
-
-        primary_model = (
-            "gemini-3.1-pro-preview"
-            if st.session_state.mode in ["Research (Web Search)", "Coding Helper"]
-            else "gemini-3.8-flash"
-        )
-
         with st.chat_message("assistant"):
             placeholder = st.empty()
+            placeholder.markdown("✦ *Thinking...*")
+
+            mem_ctx = recall_context(prompt)
+            search_ctx = web_search(prompt) if st.session_state.mode == "Research (Web Search)" else ""
+            file_ctx = ""
+            contents_payload = []
+
+            if uploaded_file is not None:
+                raw_bytes = uploaded_file.getvalue()
+                if uploaded_file.type and uploaded_file.type.startswith("image/"):
+                    contents_payload.append(types.Part.from_bytes(data=raw_bytes, mime_type=uploaded_file.type))
+                elif uploaded_file.name.lower().endswith(".pdf"):
+                    reader = PdfReader(io.BytesIO(raw_bytes))
+                    file_ctx = "\n".join(page.extract_text() or "" for page in reader.pages[:20])
+                elif uploaded_file.name.lower().endswith(".csv"):
+                    df = pd.read_csv(io.BytesIO(raw_bytes))
+                    file_ctx = df.head(60).to_string()
+                elif uploaded_file.name.lower().endswith(".xlsx"):
+                    df = pd.read_excel(io.BytesIO(raw_bytes))
+                    file_ctx = df.head(60).to_string()
+                else:
+                    file_ctx = raw_bytes.decode("utf-8", errors="ignore")[:15000]
+
+            sys_prompt = (
+                f"{SYNTARA_SYSTEM_PROMPT}\n"
+                f"Active Mode: {st.session_state.mode}\n"
+                f"Personality: {st.session_state.personality}"
+            )
+            if mem_ctx:
+                sys_prompt += mem_ctx
+            if search_ctx:
+                sys_prompt += f"\n\nLive Web Search Results (always cite clickable Markdown links):\n{search_ctx}"
+            if file_ctx:
+                sys_prompt += f"\n\nUploaded File Content:\n{file_ctx[:15000]}"
+
+            history_text = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in st.session_state.messages[-12:])
+            contents_payload.append(history_text)
+
+            use_pro = st.session_state.mode in ["Research (Web Search)", "Coding Helper"]
+
             full_reply = ""
             try:
-                for text_chunk in iter_stream_with_fallback(contents_payload, sys_prompt, primary_model=primary_model):
+                for text_chunk in iter_stream_with_fallback(contents_payload, sys_prompt, use_pro=use_pro):
                     full_reply += text_chunk
                     placeholder.markdown(full_reply + "▌")
                 placeholder.markdown(full_reply)
@@ -526,4 +543,5 @@ else:
                 placeholder.error(full_reply)
 
         st.session_state.messages.append({"role": "assistant", "content": full_reply})
-        save_memory_fact(prompt)
+        save_memory_async(prompt)
+        
